@@ -1,18 +1,32 @@
 import argparse
 import json
-import subprocess
-from datetime import datetime
+import os
+from datetime import date, datetime
 from pathlib import Path
 
 import trafilatura
+import yaml
+from dotenv import load_dotenv
+from openai import APIConnectionError, InternalServerError, OpenAI, RateLimitError
 
 from src import state
+from src.email_sender import send_email
 from src.fetchers import fetch_rss
-from src.runner import load_sources
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = ROOT / "prompts" / "briefing_es_v3.txt"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+MODELO_POR_DEFECTO = "gemini-3.8-flash"
+RESPALDO_POR_DEFECTO = "gemini-3.5-flash-lite"
+# Errores transitorios: solo con ellos se prueba el modelo de respaldo.
+# APIConnectionError incluye APITimeoutError; InternalServerError, cualquier 5xx.
+TRANSITORIOS = (RateLimitError, InternalServerError, APIConnectionError)
+
+
+def load_sources(config_path):
+    with open(config_path, encoding="utf-8") as f:
+        return (yaml.safe_load(f) or {}).get("sources", [])
 
 
 def recoger_noticias():
@@ -52,10 +66,56 @@ def recoger_noticias():
     return noticias
 
 
+def pedir(cliente, modelo, prompt, lote):
+    respuesta = cliente.chat.completions.create(
+        model=modelo,
+        messages=[
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": f"Artículos en JSON:\n{lote}"},
+        ],
+    )
+    eleccion = respuesta.choices[0]
+    texto = (eleccion.message.content or "").strip()
+    if eleccion.finish_reason != "stop":
+        raise SystemExit(f"{modelo} no terminó la respuesta (finish_reason={eleccion.finish_reason}).")
+    if not texto:
+        raise SystemExit(f"{modelo} no generó un briefing con contenido.")
+    return texto + "\n"
+
+
+def generar(prompt, lote):
+    """Devuelve (briefing, modelo usado). Pasa al respaldo solo con errores transitorios."""
+    principal = os.environ.get("GEMINI_MODEL") or MODELO_POR_DEFECTO
+    respaldo = os.environ.get("GEMINI_FALLBACK_MODEL") or RESPALDO_POR_DEFECTO
+    cliente = OpenAI(
+        api_key=os.environ["GEMINI_API_KEY"],
+        base_url=GEMINI_BASE_URL,
+        timeout=300,
+        max_retries=3,
+    )
+    try:
+        return pedir(cliente, principal, prompt, lote), principal
+    except TRANSITORIOS as error:
+        codigo = getattr(error, "status_code", "sin respuesta")
+        print(f"{principal} falló ({type(error).__name__}, {codigo}). Probando {respaldo}.", flush=True)
+    return pedir(cliente.with_options(max_retries=1), respaldo, prompt, lote), respaldo
+
+
+def datos_correo():
+    usuario = os.environ.get("EMAIL_USER")
+    clave = os.environ.get("EMAIL_PASSWORD")
+    if not usuario or not clave:
+        raise SystemExit("Faltan EMAIL_USER o EMAIL_PASSWORD. Usa --sin-correo para no enviar.")
+    return usuario, clave, os.environ.get("EMAIL_TO") or usuario
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lote", type=Path, help="Reutiliza un lote JSON guardado")
+    parser.add_argument("--sin-correo", action="store_true", help="Genera el briefing sin enviarlo")
     args = parser.parse_args()
+    load_dotenv(ROOT / ".env")
+    correo = None if args.sin_correo else datos_correo()
 
     if args.lote:
         noticias = json.loads(args.lote.read_text(encoding="utf-8"))
@@ -63,7 +123,7 @@ def main():
         noticias = recoger_noticias()
 
     if not noticias:
-        raise SystemExit("El lote está vacío. Se omite la llamada a Codex.")
+        raise SystemExit("El lote está vacío. Se omite la llamada a Gemini.")
 
     ejecucion = ROOT / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     ejecucion.mkdir(parents=True)
@@ -74,23 +134,23 @@ def main():
 
     salida = ejecucion / "briefing.md"
     print(f"\n{len(noticias)} artículos. Ejecución: {ejecucion}", flush=True)
-    subprocess.run(
-        ["codex", "exec", "--sandbox", "read-only", "-o", str(salida), "-"],
-        input=f"{prompt}\n\nArtículos en JSON:\n{lote}",
-        text=True,
-        cwd=ROOT,
-        check=True,
-    )
-    if not salida.is_file() or not salida.read_text(encoding="utf-8").strip():
-        raise SystemExit("Codex no generó un briefing con contenido.")
+    briefing, modelo = generar(prompt, lote)
+    salida.write_text(briefing, encoding="utf-8")
+    (ejecucion / "modelo.txt").write_text(modelo + "\n", encoding="utf-8")
+    print(f"\nModelo usado: {modelo}")
+    print(f"Briefing guardado en {salida}")
+
+    if correo:
+        usuario, clave, destino = correo
+        send_email(f"{briefing}\n---\nGenerado con {modelo}\n", date=date.today().isoformat(), smtp_user=usuario,
+                   smtp_password=clave, to_address=destino, language="es")
+        print("Correo enviado.")
 
     if not args.lote:
         historial = state.load()
         for noticia in noticias:
             state.mark_seen(historial, "seenArticles", noticia["url"])
         state.save(historial)
-
-    print(f"\nBriefing guardado en {salida}")
 
 
 if __name__ == "__main__":
